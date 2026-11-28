@@ -1,0 +1,64 @@
+[project]
+name = "flytracker"
+version = "0.1.0"
+description = "Hybrid cloud (Modal.com) + local PC flight price tracker and ML predictor for Wizz Air and configurable flight APIs."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "apprise>=1.9.0",
+    "duckdb>=1.1.0",
+    "fast-flights>=2.2",
+    "holidays>=0.60",
+    "httpx>=0.27.0",
+    "joblib>=1.4.0",
+    "lightgbm>=4.5.0",
+    "modal>=0.73.0",
+    "numpy>=2.0.0",
+    "pandas>=2.2.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "rich>=13.9.0",
+    "scikit-learn>=1.5.0",
+    "typer>=0.12.0",
+]
+
+[project.optional-dependencies]
+browser = [
+    "playwright>=1.49.0",
+]
+llm-mcp = [
+    "litellm>=1.60.0",
+    "mcp>=1.6.0",
+]
+local-ui = [
+    "plotly>=5.24.0",
+    "streamlit>=1.40.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "respx>=0.22.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+flytracker = "flytracker.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flytracker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint.per-file-ignores]
+"src/flytracker/cli.py" = ["B008"]

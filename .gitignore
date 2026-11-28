@@ -1,0 +1,31 @@
+# Whitelist-only .gitignore: ignore everything by default
+*
+
+# Root project & configuration files
+!.gitignore
+!.env.example
+!README.md
+!pyproject.toml
+!uv.lock
+
+# Optional Streamlit theme config (never secrets.toml)
+!.streamlit/
+!.streamlit/config.toml
+
+# Source code
+!src/
+!src/**/
+!src/**/*.py
+!src/**/*.sql
+!src/**/*.toml
+
+# Test suite
+!tests/
+!tests/**/
+!tests/**/*.py
+
+# Re-ignore Python build/cache artifacts inside whitelisted trees
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
