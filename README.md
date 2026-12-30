@@ -11,7 +11,7 @@ Built for **Wizz Air** (`W6`, `W4`, `W9`) and configurable flight APIs — combi
 [![DuckDB](https://img.shields.io/badge/OLAP-DuckDB-FFF000?style=for-the-badge&logo=duckdb&logoColor=black)](https://duckdb.org/)
 [![LightGBM](https://img.shields.io/badge/ML-LightGBM%20Quantile-02569B?style=for-the-badge)](https://lightgbm.readthedocs.io/)
 [![Ruff](https://img.shields.io/badge/Code%20Style-Ruff-D7FF64?style=for-the-badge&logo=ruff&logoColor=black)](https://docs.astral.sh/ruff/)
-[![Tests](https://img.shields.io/badge/Tests-pytest%20(46%20cases)-2EA44F?style=for-the-badge&logo=pytest&logoColor=white)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-pytest%20(48%20cases)-2EA44F?style=for-the-badge&logo=pytest&logoColor=white)](#development--testing)
 
 <p>
   <a href="#why-flypricetracker">Highlights</a> •
@@ -122,7 +122,7 @@ Launch the local **Streamlit + Plotly** workbench with `uv run --no-sync flytrac
 | **Trajectories & curves** | Inspect single-flight price history and 2D booking curves (fare vs. days before departure). |
 | **Tracked routes** | Manage routes with inline **Edit**, **Pause/Resume**, and confirmed **Delete** actions, add routes via a **3-step guided wizard** (`1. Route & trip` → `2. Dates & stay` → `3. Target & save`), or reset the local/Modal database in the collapsible **Danger zone**. |
 | **Providers** | Compare snapshot coverage and average fare breakdown by provider. |
-| **Sidebar controls** | Run **Two-way sync with Modal**, **Trigger remote cloud scrape**, **Fetch live flights (`fast_flights`)** with optional **Auto-push to Modal after scrape**, and **Train quantile predictor** (with optional Modal upload). |
+| **Sidebar controls** | Run **Two-way sync with Modal**, **Trigger remote cloud scrape**, **Fetch live flights (`fast_flights`)** with optional **Auto-push to Modal after scrape**, and **Train quantile predictor** (with optional Modal upload). Long-running tasks run in the background with a live progress bar, elapsed timer, collapsible logs, and **Stop** button at the top of the left sidebar — locking sidebar controls and conflicting route/DB mutations while keeping read-only exploration tabs interactive, then refreshing automatically with a toast notification on completion (`Data as of HH:MM:SS UTC`). |
 
 ---
 
@@ -283,9 +283,11 @@ src/flytracker/
 │   ├── wizzair_mcp_llm.py       # Optional local LiteLLM + @playwright/mcp agent (`ENABLE_DIRECT_SCRAPING=true`)
 │   └── hybrid.py                # Optional API + direct deep-check hybrid provider
 ├── sync/modal_sync.py           # Modal Volume/RPC client (pull-merge, push-merge, two-way sync, route CRUD)
-└── ui/app.py                    # Streamlit + Plotly dashboard
+└── ui/
+    ├── app.py                   # Streamlit + Plotly dashboard
+    └── task_runner.py           # Thread-safe background task controller (progress & cooperative cancel)
 
-tests/                           # 46 unit, integration, CLI & headless Streamlit AppTest tests
+tests/                           # 48 unit, integration, CLI & headless Streamlit AppTest tests
 ```
 
 </details>

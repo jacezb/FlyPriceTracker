@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+from collections.abc import Callable
 
 from flytracker.alerts.notifier import AlertNotifier
 from flytracker.cloud.scheduler import compute_next_scrape_at
@@ -28,6 +29,8 @@ async def run_collection_cycle(
     provider_override: ProviderMode | None = None,
     send_alerts: bool = True,
     inter_route_jitter_seconds: tuple[float, float] = (2.0, 6.0),
+    progress_callback: Callable[[str, float | None], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> ScrapeRunSummary:
     """Execute one complete scrape -> store -> predict -> alert cycle."""
     summary = ScrapeRunSummary()
@@ -39,11 +42,18 @@ async def run_collection_cycle(
     if not routes:
         return summary
 
+    total_legs = sum(len(r.scrape_legs()) for r in routes)
+    completed_legs = 0
+
     one_way_flight_ids: set[int] = set()
     scraped_round_trip_routes: list[RouteConfig] = []
     now = utc_now()
 
+    cancelled = False
     for idx, route in enumerate(routes):
+        if cancel_check and cancel_check():
+            cancelled = True
+            break
         if idx > 0 and inter_route_jitter_seconds[1] > 0:
             await asyncio.sleep(random.uniform(*inter_route_jitter_seconds))
 
@@ -57,6 +67,14 @@ async def run_collection_cycle(
         route_inserted = 0
 
         for leg_idx, leg in enumerate(legs):
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
+            if progress_callback:
+                progress_callback(
+                    f"Checking route {idx + 1}/{len(routes)}: {leg.origin_iata} -> {leg.destination_iata}",
+                    completed_legs / max(1, total_legs),
+                )
             if leg_idx > 0 and inter_route_jitter_seconds[1] > 0:
                 await asyncio.sleep(
                     random.uniform(
@@ -84,6 +102,8 @@ async def run_collection_cycle(
                 )
                 logger.exception(msg)
                 summary.errors.append(msg)
+            finally:
+                completed_legs += 1
 
         if route_succeeded and route.id is not None:
             next_ts = compute_next_scrape_at(route, now=now)
@@ -91,6 +111,12 @@ async def run_collection_cycle(
 
         if route.is_round_trip and route_inserted > 0:
             scraped_round_trip_routes.append(route)
+
+        if cancelled:
+            break
+
+    if progress_callback and not cancelled:
+        progress_callback("Finalizing collection cycle...", 1.0)
 
     if send_alerts and (one_way_flight_ids or scraped_round_trip_routes):
         analytics = FlightAnalytics(repository.db_path)

@@ -9,8 +9,8 @@ import shutil
 import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
-from typing import Any
+from datetime import UTC, date, datetime, timedelta
+from typing import Any, Literal
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -33,6 +33,11 @@ from flytracker.providers.base import ProviderError, resolve_airline_codes
 from flytracker.providers.wizzair_direct import WizzAirDirectProvider
 from flytracker.providers.wizzair_mcp_llm import McpRunController
 from flytracker.sync.modal_sync import ModalSyncClient, SyncError
+from flytracker.ui.task_runner import (
+    BackgroundTaskController,
+    TaskContext,
+    TaskResult,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -175,6 +180,138 @@ def _run_async_in_thread(coro: Any) -> Any:
         return pool.submit(_runner).result()
 
 
+def _get_bg_controller() -> BackgroundTaskController:
+    controller: BackgroundTaskController | None = st.session_state.get("bg_task_controller")
+    if controller is None:
+        controller = BackgroundTaskController()
+        st.session_state["bg_task_controller"] = controller
+    return controller
+
+
+def _is_mcp_task_active() -> bool:
+    controller: McpRunController | None = st.session_state.get("mcp_run_controller")
+    if controller is None:
+        return False
+    return controller.get_snapshot()["status"] in ("running", "paused_for_human")
+
+
+def _is_any_task_active() -> bool:
+    return _get_bg_controller().is_active() or _is_mcp_task_active()
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _mark_data_refreshed() -> None:
+    st.session_state["last_data_refresh_utc"] = datetime.now(UTC).strftime("%H:%M:%S UTC")
+
+
+def _get_last_refresh_label() -> str:
+    if "last_data_refresh_utc" not in st.session_state:
+        _mark_data_refreshed()
+    return str(st.session_state["last_data_refresh_utc"])
+
+
+def _render_task_flash() -> None:
+    toast_msg = st.session_state.pop("pending_toast", None)
+    if toast_msg:
+        text, icon = toast_msg
+        st.toast(text, icon=icon)
+
+    flash = st.session_state.pop("task_flash", None)
+    if not flash:
+        return
+    level = flash.get("level", "info")
+    message = flash.get("message", "")
+    logs = flash.get("logs") or []
+    if level == "success":
+        st.success(message, icon=":material/check_circle:")
+    elif level == "warning":
+        st.warning(message, icon=":material/warning:")
+    elif level == "error":
+        st.error(message, icon=":material/error:")
+    else:
+        st.info(message, icon=":material/info:")
+    if logs:
+        with st.expander("Last task logs", expanded=False):
+            st.code("\n".join(logs), language="text")
+
+
+@st.fragment(run_every=0.5)
+def _render_sidebar_task_banner() -> None:
+    """Render a compact progress and Stop card at the top of the sidebar while a task runs."""
+    controller = _get_bg_controller()
+    snap = controller.get_snapshot()
+
+    if snap.is_terminal:
+        done = controller.consume_completion()
+        if done is not None:
+            message = done.result_message or done.error_message or f"{done.label} finished."
+            if done.status == "error" and done.error_message:
+                message = f"{done.label} failed: {done.error_message}"
+            st.session_state["task_flash"] = {
+                "level": done.result_level,
+                "message": message,
+                "logs": list(done.logs),
+            }
+            toast_icon = {
+                "success": ":material/check_circle:",
+                "warning": ":material/warning:",
+                "error": ":material/error:",
+            }.get(done.result_level, ":material/info:")
+            toast_prefix = (
+                "Data updated — "
+                if done.status == "completed" and done.kind != "train_model"
+                else ""
+            )
+            st.session_state["pending_toast"] = (f"{toast_prefix}{message}", toast_icon)
+            _mark_data_refreshed()
+            if done.kind in ("wizz_direct_sidebar", "wizz_direct_tab") and done.logs:
+                st.session_state["last_local_wizz_logs"] = list(done.logs)
+            if done.kind == "wizz_direct_tab" and done.extra.get("quotes") is not None:
+                st.session_state["last_local_wizz_quotes"] = done.extra["quotes"]
+            st.rerun()
+        return
+
+    if not snap.is_active:
+        return
+
+    with st.container(border=True, gap="xsmall"):
+        is_cancelling = snap.status == "cancelling"
+        elapsed = _format_elapsed(snap.elapsed_seconds)
+        icon = ":material/hourglass_bottom:" if is_cancelling else ":material/sync:"
+
+        with st.container(
+            horizontal=True,
+            vertical_alignment="center",
+            horizontal_alignment="distribute",
+            wrap=False,
+        ):
+            with st.container(horizontal=True, vertical_alignment="center", gap="xsmall", wrap=False):
+                st.markdown(icon)
+                st.badge(elapsed, color="orange" if is_cancelling else "blue")
+
+            if st.button(
+                "Stopping" if is_cancelling else "Stop",
+                type="primary",
+                icon=":material/stop_circle:",
+                disabled=is_cancelling,
+                key="btn_stop_active_task",
+            ):
+                controller.cancel()
+                st.rerun()
+
+        if snap.progress is not None:
+            st.progress(snap.progress)
+        else:
+            st.caption("In progress...")
+
+        st.caption(snap.phase or snap.label)
+
+
 def _execute_local_wizz_scrape(
     settings: Settings,
     repo: FlightRepository,
@@ -182,9 +319,16 @@ def _execute_local_wizz_scrape(
     *,
     headless: bool = True,
     api_version_override: str | None = None,
+    task_ctx: TaskContext | None = None,
 ) -> tuple[list[FlightQuote], int, list[str], list[str]]:
     """Run WizzAirDirectProvider locally from this PC, returning quotes, count, errors, and logs."""
     logs: list[str] = []
+
+    def _log(line: str) -> None:
+        logs.append(line)
+        if task_ctx is not None:
+            task_ctx.append_log(line)
+
     local_settings = settings.model_copy(
         update={
             "browser_headless": headless,
@@ -195,58 +339,96 @@ def _execute_local_wizz_scrape(
             ),
         }
     )
-    provider = WizzAirDirectProvider(settings=local_settings, log_callback=logs.append)
+    provider = WizzAirDirectProvider(settings=local_settings, log_callback=_log)
+
+    all_legs = [leg for route in routes for leg in route.scrape_legs()]
+    total_legs = max(1, len(all_legs))
 
     async def _scrape_all() -> tuple[list[FlightQuote], list[str]]:
         collected: list[FlightQuote] = []
         errors: list[str] = []
-        for route in routes:
-            for leg in route.scrape_legs():
-                try:
-                    quotes = await provider.fetch_quotes(leg)
-                    collected.extend(quotes)
-                except ProviderError as exc:
-                    msg = f"{leg.origin_iata} -> {leg.destination_iata}: {exc}"
-                    logs.append(f"[ERROR] {msg}")
-                    errors.append(msg)
-                except Exception as exc:  # noqa: BLE001 - capture full traceback for diagnostics
-                    tb = traceback.format_exc()
-                    msg = f"{leg.origin_iata} -> {leg.destination_iata}: {type(exc).__name__}: {exc}"
-                    logs.append(f"[ERROR] {msg}\n{tb}")
-                    errors.append(msg)
+        for idx, leg in enumerate(all_legs):
+            if task_ctx is not None and task_ctx.is_cancelled():
+                _log("[CANCELLED] Stopped by user before next leg.")
+                break
+            if task_ctx is not None:
+                task_ctx.report_progress(
+                    f"Scraping {leg.origin_iata} -> {leg.destination_iata} ({idx + 1}/{total_legs})",
+                    idx / total_legs,
+                )
+            try:
+                quotes = await provider.fetch_quotes(leg)
+                collected.extend(quotes)
+            except ProviderError as exc:
+                msg = f"{leg.origin_iata} -> {leg.destination_iata}: {exc}"
+                _log(f"[ERROR] {msg}")
+                errors.append(msg)
+            except Exception as exc:  # noqa: BLE001 - capture full traceback for diagnostics
+                tb = traceback.format_exc()
+                msg = f"{leg.origin_iata} -> {leg.destination_iata}: {type(exc).__name__}: {exc}"
+                _log(f"[ERROR] {msg}\n{tb}")
+                errors.append(msg)
         return collected, errors
 
-    quotes, errors = _run_async_in_thread(_scrape_all())
+    if task_ctx is not None:
+        quotes, errors = task_ctx.run_async(_scrape_all())
+    else:
+        quotes, errors = _run_async_in_thread(_scrape_all())
     inserted, _ = repo.insert_quotes(quotes)
-    logs.append(f"[DB] Inserted {inserted} snapshot(s) into {repo.db_path}")
-    st.session_state["last_local_wizz_logs"] = logs
+    _log(f"[DB] Inserted {inserted} snapshot(s) into {repo.db_path}")
     return quotes, inserted, errors, logs
 
 
 def _execute_local_fast_flights_scrape(
     settings: Settings,
     repo: FlightRepository,
+    *,
+    task_ctx: TaskContext | None = None,
 ) -> ScrapeRunSummary:
     """Run a local `fast_flights` collection cycle across all active routes."""
-    return _run_async_in_thread(
-        run_collection_cycle(
-            repository=repo,
-            settings=settings,
-            force_all=True,
-            provider_override=ProviderMode.FAST_FLIGHTS,
-            send_alerts=False,
-            inter_route_jitter_seconds=(0.5, 1.5),
-        )
+    coro = run_collection_cycle(
+        repository=repo,
+        settings=settings,
+        force_all=True,
+        provider_override=ProviderMode.FAST_FLIGHTS,
+        send_alerts=False,
+        inter_route_jitter_seconds=(0.5, 1.5),
+        progress_callback=task_ctx.report_progress if task_ctx is not None else None,
+        cancel_check=task_ctx.is_cancelled if task_ctx is not None else None,
     )
+    if task_ctx is not None:
+        return task_ctx.run_async(coro)
+    return _run_async_in_thread(coro)
 
 
-def _render_sidebar(settings: Settings, repo: FlightRepository) -> None:
+def _sidebar_section_for_kind(kind: str, *, direct_enabled: bool) -> str:
+    if kind in ("two_way_sync", "remote_scrape"):
+        return "modal_sync"
+    if kind in ("wizz_direct_sidebar", "wizz_direct_tab"):
+        return "local_wizz" if direct_enabled else "local_live"
+    if kind == "train_model":
+        return "ml_model"
+    return "local_live"
+
+
+def _render_sidebar(settings: Settings, repo: FlightRepository, *, is_busy: bool = False) -> None:
     st.sidebar.title(":material/flight_takeoff: FlyPriceTracker")
     st.sidebar.caption(
         f"Default provider: **`{settings.default_provider.value}`** | DB: `{settings.db_path}`"
     )
 
+    controller = _get_bg_controller()
+    bg_snap = controller.get_snapshot()
+    active_section = (
+        _sidebar_section_for_kind(bg_snap.kind, direct_enabled=settings.enable_direct_scraping)
+        if (bg_snap.is_active or bg_snap.is_terminal)
+        else None
+    )
+
     st.sidebar.subheader(":material/cloud_sync: Modal.com cloud sync")
+    if active_section == "modal_sync":
+        with st.sidebar:
+            _render_sidebar_task_banner()
     sync_client = ModalSyncClient(settings)
     sync_flash = st.session_state.pop("sidebar_sync_flash", None)
     if sync_flash:
@@ -257,37 +439,61 @@ def _render_sidebar(settings: Settings, repo: FlightRepository) -> None:
         icon=":material/sync:",
         width="stretch",
         key="btn_two_way_sync_modal",
+        disabled=is_busy,
         help=(
             "Merges new Modal Cloud snapshots into your local DB and pushes your local "
             "snapshots (e.g. fast_flights) back to Modal without overwriting either side."
         ),
     ):
-        try:
+        def _two_way_worker(ctx: TaskContext) -> TaskResult:
+            ctx.report_progress("Pulling & merging Modal Cloud database...", None)
             res = sync_client.two_way_sync()
             pulled = res.get("pulled") or {"flights": 0, "snapshots": 0}
             pushed = res.get("pushed") or {"flights": 0, "snapshots": 0}
-            st.session_state["sidebar_sync_flash"] = (
-                f"Two-way sync complete — pulled +{pulled['snapshots']} / "
-                f"pushed +{pushed['snapshots']} snapshot(s)."
+            return TaskResult(
+                message=(
+                    f"Two-way sync complete — pulled +{pulled['snapshots']} / "
+                    f"pushed +{pushed['snapshots']} snapshot(s)."
+                ),
+                level="success",
             )
-            st.rerun()
-        except SyncError as exc:
-            st.sidebar.error(str(exc))
+
+        controller.start(
+            kind="two_way_sync",
+            label="Two-way sync with Modal Cloud",
+            worker_fn=_two_way_worker,
+            initial_phase="Connecting to Modal Cloud...",
+        )
+        st.rerun()
 
     if st.sidebar.button(
         "Trigger remote cloud scrape",
         icon=":material/rocket_launch:",
         width="stretch",
         key="btn_trigger_remote_scrape",
+        disabled=is_busy,
     ):
-        try:
+        def _remote_worker(ctx: TaskContext) -> TaskResult:
+            ctx.report_progress("Running remote scrape on Modal Cloud...", None)
             res = sync_client.trigger_remote_scrape(force_all=True)
-            st.sidebar.success(f"Cloud scrape finished: {res}")
-        except SyncError as exc:
-            st.sidebar.error(str(exc))
+            return TaskResult(
+                message=f"Cloud scrape finished: {res}",
+                level="success",
+            )
+
+        controller.start(
+            kind="remote_scrape",
+            label="Remote Modal Cloud scrape",
+            worker_fn=_remote_worker,
+            initial_phase="Triggering remote Modal function...",
+        )
+        st.rerun()
 
     st.sidebar.divider()
     st.sidebar.subheader(":material/travel_explore: Local live scrape")
+    if active_section == "local_live":
+        with st.sidebar:
+            _render_sidebar_task_banner()
     ff_flash = st.session_state.pop("sidebar_fast_flights_flash", None)
     if ff_flash:
         level, msg = ff_flash
@@ -300,6 +506,7 @@ def _render_sidebar(settings: Settings, repo: FlightRepository) -> None:
         "Auto-push to Modal after scrape",
         value=False,
         key="chk_ff_auto_push_modal",
+        disabled=is_busy,
         help="Automatically merge newly collected local fast_flights snapshots into Modal Cloud.",
     )
 
@@ -308,6 +515,7 @@ def _render_sidebar(settings: Settings, repo: FlightRepository) -> None:
         icon=":material/flight_takeoff:",
         width="stretch",
         key="btn_sidebar_local_fast_flights",
+        disabled=is_busy,
         help=(
             "Queries Google Flights live from your PC for all active routes "
             "(both directions for round trips) with gentle pacing and saves snapshots locally."
@@ -317,45 +525,65 @@ def _render_sidebar(settings: Settings, repo: FlightRepository) -> None:
         if not active_routes:
             st.sidebar.warning("No active routes found. Add a route in Tracked routes first.")
         else:
-            with st.sidebar.status(
-                "Fetching live Google Flights via fast_flights...", expanded=True
-            ) as status:
-                summary = _execute_local_fast_flights_scrape(settings=settings, repo=repo)
-                if summary.errors:
-                    for err in summary.errors:
-                        st.error(err)
+            def _ff_worker(ctx: TaskContext) -> TaskResult:
+                summary = _execute_local_fast_flights_scrape(
+                    settings=settings,
+                    repo=repo,
+                    task_ctx=ctx,
+                )
+                logs = list(summary.errors)
+                if ctx.is_cancelled():
+                    return TaskResult(
+                        message=(
+                            f"Stopped fast_flights scrape. Saved {summary.snapshots_inserted} "
+                            f"snapshot(s) across {summary.routes_checked} route(s)."
+                        ),
+                        level="warning",
+                        logs=logs,
+                    )
                 if summary.snapshots_inserted > 0:
                     msg = (
                         f"Saved {summary.snapshots_inserted} live fast_flights snapshot(s) "
                         f"across {summary.routes_checked} route(s)."
                     )
-                    flash_level = "success"
-                    if ff_auto_push:
+                    level: Literal["success", "warning"] = "success"
+                    if ff_auto_push and not ctx.is_cancelled():
+                        ctx.report_progress("Pushing new snapshots to Modal Cloud...", 0.95)
                         try:
                             pushed = sync_client.push_merge_db()
                             msg += f" Pushed +{pushed['snapshots']} snapshot(s) to Modal."
                         except SyncError as exc:
-                            flash_level = "warning"
+                            level = "warning"
                             msg += f" (Modal push failed: {exc})"
-                    status.update(label=msg, state="complete")
-                    st.session_state["sidebar_fast_flights_flash"] = (flash_level, msg)
-                    st.rerun()
-                else:
-                    status.update(
-                        label=(
-                            f"Completed ({summary.quotes_collected} quotes, "
-                            f"{len(summary.errors)} error(s))"
-                        ),
-                        state="error" if summary.errors else "complete",
-                    )
+                    return TaskResult(message=msg, level=level, logs=logs)
+                return TaskResult(
+                    message=(
+                        f"Completed fast_flights scrape ({summary.quotes_collected} quotes, "
+                        f"{len(summary.errors)} error(s))."
+                    ),
+                    level="error" if summary.errors else "info",
+                    logs=logs,
+                )
+
+            controller.start(
+                kind="fast_flights",
+                label="Fetching live flights (fast_flights)",
+                worker_fn=_ff_worker,
+                initial_phase="Preparing active routes...",
+            )
+            st.rerun()
 
     if settings.enable_direct_scraping:
         st.sidebar.divider()
         st.sidebar.subheader(":material/travel_explore: Local Wizz Air scrape")
+        if active_section == "local_wizz":
+            with st.sidebar:
+                _render_sidebar_task_banner()
         sidebar_visible_browser = st.sidebar.toggle(
             "Show browser window",
             value=False,
             key="sidebar_wizz_visible_browser",
+            disabled=is_busy,
             help="Run Chromium visibly on your PC instead of headless mode.",
         )
         if st.sidebar.button(
@@ -363,65 +591,96 @@ def _render_sidebar(settings: Settings, repo: FlightRepository) -> None:
             icon=":material/language:",
             width="stretch",
             key="btn_sidebar_local_wizz",
+            disabled=is_busy,
         ):
             active_routes = repo.list_routes(active_only=True)
             if not active_routes:
                 st.sidebar.warning("No active routes found. Add a route first.")
             else:
-                with st.sidebar.status("Scraping Wizz Air locally...", expanded=True) as status:
+                def _wizz_sidebar_worker(ctx: TaskContext) -> TaskResult:
                     quotes, inserted, errors, logs = _execute_local_wizz_scrape(
                         settings=settings,
                         repo=repo,
                         routes=active_routes,
                         headless=not sidebar_visible_browser,
+                        task_ctx=ctx,
                     )
-                    if errors:
-                        for err in errors:
-                            st.error(err)
-                    st.code("\n".join(logs), language="text")
+                    if ctx.is_cancelled():
+                        return TaskResult(
+                            message=f"Stopped local Wizz Air scrape. Saved {inserted} snapshot(s).",
+                            level="warning",
+                            logs=logs,
+                        )
                     if inserted > 0:
-                        status.update(
-                            label=f"Saved {inserted} local Wizz Air snapshots",
-                            state="complete",
+                        return TaskResult(
+                            message=f"Saved {inserted} local Wizz Air snapshot(s).",
+                            level="warning" if errors else "success",
+                            logs=logs,
                         )
-                        st.rerun()
-                    else:
-                        status.update(
-                            label=f"Completed ({len(quotes)} quotes, {len(errors)} error(s))",
-                            state="error" if errors else "complete",
-                        )
+                    return TaskResult(
+                        message=(
+                            f"Completed local Wizz Air scrape ({len(quotes)} quotes, "
+                            f"{len(errors)} error(s))."
+                        ),
+                        level="error" if errors else "info",
+                        logs=logs,
+                    )
+
+                controller.start(
+                    kind="wizz_direct_sidebar",
+                    label="Scraping Wizz Air locally",
+                    worker_fn=_wizz_sidebar_worker,
+                    initial_phase="Launching local Chromium...",
+                )
+                st.rerun()
 
     st.sidebar.divider()
     st.sidebar.subheader(":material/neurology: ML model (LightGBM)")
+    if active_section == "ml_model":
+        with st.sidebar:
+            _render_sidebar_task_banner()
     push_after = st.sidebar.checkbox(
         "Push trained model to Modal",
         value=False,
         key="chk_push_model_modal",
+        disabled=is_busy,
     )
     if st.sidebar.button(
         "Train quantile predictor",
         icon=":material/model_training:",
         width="stretch",
         key="btn_train_model",
+        disabled=is_busy,
     ):
-        analytics = FlightAnalytics(repo.db_path)
-        predictor = PricePredictor(settings.models_dir)
-        try:
+        def _train_worker(ctx: TaskContext) -> TaskResult:
+            ctx.report_progress("Training LightGBM quantile predictor...", None)
+            analytics = FlightAnalytics(repo.db_path)
+            predictor = PricePredictor(settings.models_dir)
             metrics = predictor.train(analytics)
-            st.sidebar.success(
-                f"Trained on {metrics['training_rows']} snapshots. Metrics: {metrics['metrics']}"
+            msg = (
+                f"Trained on {metrics['training_rows']} snapshots. "
+                f"Metrics: {metrics['metrics']}"
             )
-            if push_after:
+            if push_after and not ctx.is_cancelled():
+                ctx.report_progress("Uploading trained model to Modal Cloud...", 0.9)
                 remote = sync_client.push_model()
-                st.sidebar.info(f"Uploaded model to Modal: {remote}")
-        except (ValueError, SyncError, OSError) as exc:
-            st.sidebar.warning(str(exc))
+                msg += f" Uploaded model to Modal: {remote}"
+            return TaskResult(message=msg, level="success")
+
+        controller.start(
+            kind="train_model",
+            label="Training LightGBM quantile model",
+            worker_fn=_train_worker,
+            initial_phase="Loading historical snapshots...",
+        )
+        st.rerun()
 
     st.sidebar.divider()
     stats = repo.get_stats()
     st.sidebar.metric("Tracked routes (active)", f"{stats['active_routes']} / {stats['routes']}")
     st.sidebar.metric("Tracked flights", stats["flights"])
     st.sidebar.metric("Price snapshots", stats["snapshots"])
+    st.sidebar.caption(f"Data as of `{_get_last_refresh_label()}`")
 
 
 def _render_signals_tab(
@@ -735,7 +994,14 @@ def _render_round_trips_tab(
         key="rt_sort_by",
     )
     max_results = int(
-        c4.number_input("Max options", min_value=5, max_value=200, value=25, step=5, key="rt_top_n")
+        c4.number_input(
+            "Max options",
+            min_value=5,
+            max_value=200,
+            value=25,
+            step=5,
+            key="rt_top_n",
+        )
     )
 
     stay_min, stay_max = st.slider(
@@ -966,7 +1232,10 @@ def _render_round_trips_tab(
         )
 
 
-def _render_charts_tab(repo: FlightRepository, analytics: FlightAnalytics) -> None:
+def _render_charts_tab(
+    repo: FlightRepository,
+    analytics: FlightAnalytics,
+) -> None:
     latest = repo.get_latest_flight_snapshots(upcoming_only=False)
     if not latest:
         st.info(
@@ -1090,13 +1359,19 @@ def _render_charts_tab(repo: FlightRepository, analytics: FlightAnalytics) -> No
             )
 
 
-def _render_local_wizz_tab(settings: Settings, repo: FlightRepository) -> None:
+def _render_local_wizz_tab(
+    settings: Settings,
+    repo: FlightRepository,
+    *,
+    is_busy: bool = False,
+) -> None:
     st.subheader("Local Wizz Air direct scrape")
     engine_mode = st.segmented_control(
         "Local browser engine",
         options=["LLM + Playwright MCP (semi-auto)", "Direct Playwright API"],
         default="LLM + Playwright MCP (semi-auto)",
         key="local_wizz_engine_mode",
+        disabled=is_busy,
     )
 
     routes = repo.list_routes()
@@ -1105,6 +1380,7 @@ def _render_local_wizz_tab(settings: Settings, repo: FlightRepository) -> None:
         options=["Tracked route", "Custom route"],
         default="Tracked route" if routes else "Custom route",
         key="local_wizz_target_mode",
+        disabled=is_busy,
     )
 
     default_origin = "WAW"
@@ -1123,6 +1399,7 @@ def _render_local_wizz_tab(settings: Settings, repo: FlightRepository) -> None:
             "Choose tracked route",
             list(route_map.keys()),
             key="local_wizz_tracked_route_select",
+            disabled=is_busy,
         )
         selected = route_map[chosen_route_label]
         default_origin = selected.origin_iata
@@ -1152,25 +1429,27 @@ def _render_local_wizz_tab(settings: Settings, repo: FlightRepository) -> None:
 
         with st.form("local_wizz_mcp_llm_form"):
             c1, c2, c3 = st.columns(3)
-            origin = c1.text_input("Origin IATA", value=default_origin, max_chars=3)
-            dest = c2.text_input("Destination IATA", value=default_dest, max_chars=3)
-            currency = c3.text_input("Currency", value=default_currency, max_chars=3)
+            origin = c1.text_input("Origin IATA", value=default_origin, max_chars=3, disabled=is_busy)
+            dest = c2.text_input("Destination IATA", value=default_dest, max_chars=3, disabled=is_busy)
+            currency = c3.text_input("Currency", value=default_currency, max_chars=3, disabled=is_busy)
 
             c4, c5, c6 = st.columns(3)
-            d_from = c4.date_input("Date from", value=default_from)
-            d_to = c5.date_input("Date to", value=max(default_to, default_from))
+            d_from = c4.date_input("Date from", value=default_from, disabled=is_busy)
+            d_to = c5.date_input("Date to", value=max(default_to, default_from), disabled=is_busy)
             max_steps = c6.number_input(
                 "Safety step limit",
                 min_value=5,
                 max_value=100,
                 value=settings.llm_mcp_max_steps,
                 step=5,
+                disabled=is_busy,
             )
 
             c7, c8 = st.columns(2)
             llm_model = c7.text_input(
                 "LLM model (LiteLLM)",
                 value=settings.llm_model,
+                disabled=is_busy,
                 help="e.g. gpt-4o-mini, gemini/gemini-2.5-flash, anthropic/claude-3-5-haiku-latest, ollama/qwen2.5:14b",
             )
             api_key_override = c8.text_input(
@@ -1178,17 +1457,20 @@ def _render_local_wizz_tab(settings: Settings, repo: FlightRepository) -> None:
                 value="",
                 type="password",
                 placeholder="Uses OPENAI_API_KEY / LLM_API_KEY from .env",
+                disabled=is_busy,
             )
 
             visible_browser = st.checkbox(
                 "Show Chromium browser window (required for manual pause/click)",
                 value=True,
                 key="form_mcp_visible_browser",
+                disabled=is_busy,
             )
             start_mcp = st.form_submit_button(
                 "Start LLM + Playwright MCP scrape",
                 type="primary",
                 icon=":material/smart_toy:",
+                disabled=is_busy,
             )
 
         if start_mcp:
@@ -1238,28 +1520,31 @@ def _render_local_wizz_tab(settings: Settings, repo: FlightRepository) -> None:
 
     with st.form("local_wizz_scrape_form"):
         c1, c2, c3 = st.columns(3)
-        origin = c1.text_input("Origin IATA", value=default_origin, max_chars=3)
-        dest = c2.text_input("Destination IATA", value=default_dest, max_chars=3)
-        currency = c3.text_input("Currency", value=default_currency, max_chars=3)
+        origin = c1.text_input("Origin IATA", value=default_origin, max_chars=3, disabled=is_busy)
+        dest = c2.text_input("Destination IATA", value=default_dest, max_chars=3, disabled=is_busy)
+        currency = c3.text_input("Currency", value=default_currency, max_chars=3, disabled=is_busy)
 
         c4, c5, c6 = st.columns(3)
-        d_from = c4.date_input("Date from", value=default_from)
-        d_to = c5.date_input("Date to", value=max(default_to, default_from))
+        d_from = c4.date_input("Date from", value=default_from, disabled=is_busy)
+        d_to = c5.date_input("Date to", value=max(default_to, default_from), disabled=is_busy)
         api_ver = c6.text_input(
             "Wizz API version override (optional)",
             value=settings.wizz_api_version or "",
             placeholder="Auto-discover",
+            disabled=is_busy,
         )
 
         visible_browser = st.checkbox(
             "Show Chromium browser window (recommended on PC)",
             value=True,
             key="form_wizz_visible_browser",
+            disabled=is_busy,
         )
         run_local = st.form_submit_button(
             "Run local Wizz Air direct scrape",
             type="primary",
             icon=":material/language:",
+            disabled=is_busy,
         )
 
     if run_local:
@@ -1277,60 +1562,80 @@ def _render_local_wizz_tab(settings: Settings, repo: FlightRepository) -> None:
             st.error(f"Invalid route parameters: {exc}")
             return
 
-        day_count = (target_route.date_to - target_route.date_from).days + 1
-        if day_count > 10:
-            st.info(
-                f"Scraping {day_count} days directly via browser. Consider narrowing to 3-7 days "
-                "for faster results and lower rate-limit risk."
-            )
+        controller = _get_bg_controller()
 
-        with st.spinner(
-            f"Launching local Chromium for {target_route.origin_iata} -> {target_route.destination_iata} "
-            f"({target_route.date_from} to {target_route.date_to})..."
-        ):
-            quotes, inserted, errors, _logs = _execute_local_wizz_scrape(
+        def _wizz_tab_worker(ctx: TaskContext) -> TaskResult:
+            quotes, inserted, errors, logs = _execute_local_wizz_scrape(
                 settings=settings,
                 repo=repo,
                 routes=[target_route],
                 headless=not visible_browser,
                 api_version_override=api_ver or None,
+                task_ctx=ctx,
+            )
+            if ctx.is_cancelled():
+                return TaskResult(
+                    message=f"Stopped local Wizz Air scrape. Saved {inserted} snapshot(s).",
+                    level="warning",
+                    logs=logs,
+                    extra={"quotes": quotes},
+                )
+            if quotes:
+                return TaskResult(
+                    message=(
+                        f"Collected {len(quotes)} Wizz Air quote(s) and saved {inserted} "
+                        f"snapshot(s) to `{repo.db_path}`."
+                    ),
+                    level="warning" if errors else "success",
+                    logs=logs,
+                    extra={"quotes": quotes},
+                )
+            return TaskResult(
+                message=(
+                    f"Completed with {len(errors)} error(s)."
+                    if errors
+                    else "No direct Wizz Air flights were returned for the selected date range."
+                ),
+                level="error" if errors else "info",
+                logs=logs,
+                extra={"quotes": []},
             )
 
-        if errors:
-            for err in errors:
-                st.error(err, title="Wizz Air direct scrape error")
+        controller.start(
+            kind="wizz_direct_tab",
+            label=f"Scraping Wizz Air ({target_route.origin_iata} -> {target_route.destination_iata})",
+            worker_fn=_wizz_tab_worker,
+            initial_phase="Launching local Chromium...",
+        )
+        st.rerun()
 
-        if quotes:
-            st.success(
-                f"Collected {len(quotes)} Wizz Air quote(s) and saved {inserted} snapshot(s) to `{repo.db_path}`."
-            )
-            results_df = pd.DataFrame(
-                [
-                    {
-                        "Flight": q.flight_number,
-                        "Route": f"{q.origin_iata} -> {q.destination_iata}",
-                        "Departure (UTC)": q.departure_dt.strftime("%Y-%m-%d %H:%M"),
-                        "Regular price": q.regular_price,
-                        "WDC price": q.wdc_price,
-                        "Currency": q.currency,
-                        "Seats left": q.remaining_seats,
-                        "Promo": q.is_promo_active,
-                    }
-                    for q in quotes
-                ]
-            )
-            st.dataframe(
-                results_df,
-                width="stretch",
-                hide_index=True,
-                alt="Collected Wizz Air direct flight quotes",
-            )
-        elif not errors:
-            st.info("No direct Wizz Air flights were returned for the selected date range.")
+    last_quotes: list[FlightQuote] = st.session_state.get("last_local_wizz_quotes", [])
+    if last_quotes:
+        results_df = pd.DataFrame(
+            [
+                {
+                    "Flight": q.flight_number,
+                    "Route": f"{q.origin_iata} -> {q.destination_iata}",
+                    "Departure (UTC)": q.departure_dt.strftime("%Y-%m-%d %H:%M"),
+                    "Regular price": q.regular_price,
+                    "WDC price": q.wdc_price,
+                    "Currency": q.currency,
+                    "Seats left": q.remaining_seats,
+                    "Promo": q.is_promo_active,
+                }
+                for q in last_quotes
+            ]
+        )
+        st.dataframe(
+            results_df,
+            width="stretch",
+            hide_index=True,
+            alt="Collected Wizz Air direct flight quotes",
+        )
 
     last_logs: list[str] = st.session_state.get("last_local_wizz_logs", [])
     if last_logs:
-        with st.expander("Last local Wizz Air scrape logs", expanded=True):
+        with st.expander("Last local Wizz Air scrape logs", expanded=False):
             st.code("\n".join(last_logs), language="text")
 
 
@@ -1400,6 +1705,7 @@ def _render_route_wizard(
     *,
     mode: str,
     existing: RouteConfig | None = None,
+    is_busy: bool = False,
 ) -> None:
     """Focused 3-step wizard for adding or editing a tracked route."""
     if "route_wizard_draft" not in st.session_state:
@@ -1418,7 +1724,12 @@ def _render_route_wizard(
         horizontal_alignment="distribute",
     ):
         with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
-            if st.button("Cancel", icon=":material/arrow_back:", key="btn_wizard_cancel"):
+            if st.button(
+                "Cancel",
+                icon=":material/arrow_back:",
+                key="btn_wizard_cancel",
+                disabled=is_busy,
+            ):
                 _close_route_wizard()
                 st.rerun()
             if is_edit and existing is not None:
@@ -1457,6 +1768,7 @@ def _render_route_wizard(
                 options=["Round-trip", "One-way"],
                 default=draft["trip_type"],
                 key=f"{key_prefix}_trip_type",
+                disabled=is_busy,
             )
             effective_trip = trip_choice or draft["trip_type"]
 
@@ -1467,6 +1779,7 @@ def _render_route_wizard(
                 max_chars=3,
                 placeholder="e.g. WAW",
                 key=f"{key_prefix}_origin",
+                disabled=is_busy,
             )
             dest_val = c2.text_input(
                 "Destination IATA",
@@ -1474,6 +1787,7 @@ def _render_route_wizard(
                 max_chars=3,
                 placeholder="e.g. TFS",
                 key=f"{key_prefix}_dest",
+                disabled=is_busy,
             )
 
             c3, c4 = st.columns(2)
@@ -1481,12 +1795,14 @@ def _render_route_wizard(
                 "Airline (WIZZ or IATA)",
                 value=draft["airline"],
                 key=f"{key_prefix}_airline",
+                disabled=is_busy,
             )
             currency_val = c4.text_input(
                 "Currency",
                 value=draft["currency"],
                 max_chars=3,
                 key=f"{key_prefix}_currency",
+                disabled=is_busy,
             )
 
             with st.container(horizontal=True, horizontal_alignment="right"):
@@ -1495,6 +1811,7 @@ def _render_route_wizard(
                     type="primary",
                     icon=":material/arrow_forward:",
                     key="btn_wizard_next_1",
+                    disabled=is_busy,
                 ):
                     orig_clean = origin_val.strip().upper()
                     dest_clean = dest_val.strip().upper()
@@ -1532,11 +1849,13 @@ def _render_route_wizard(
                 "Period start",
                 value=draft["date_from"],
                 key=f"{key_prefix}_date_from",
+                disabled=is_busy,
             )
             d_to_val = d2.date_input(
                 "Period end",
                 value=max(draft["date_to"], d_from_val),
                 key=f"{key_prefix}_date_to",
+                disabled=is_busy,
             )
 
             min_stay_val = int(draft["min_stay_days"])
@@ -1551,6 +1870,7 @@ def _render_route_wizard(
                         value=min_stay_val,
                         step=1,
                         key=f"{key_prefix}_min_stay",
+                        disabled=is_busy,
                         help="Minimum calendar days between outbound and return departure.",
                     )
                 )
@@ -1562,6 +1882,7 @@ def _render_route_wizard(
                         value=max(max_stay_val, min_stay_val),
                         step=1,
                         key=f"{key_prefix}_max_stay",
+                        disabled=is_busy,
                         help="Maximum calendar days between outbound and return departure.",
                     )
                 )
@@ -1574,7 +1895,12 @@ def _render_route_wizard(
                     )
 
             with st.container(horizontal=True, horizontal_alignment="distribute"):
-                if st.button("Back", icon=":material/arrow_back:", key="btn_wizard_back_2"):
+                if st.button(
+                    "Back",
+                    icon=":material/arrow_back:",
+                    key="btn_wizard_back_2",
+                    disabled=is_busy,
+                ):
                     draft["date_from"] = d_from_val
                     draft["date_to"] = d_to_val
                     draft["min_stay_days"] = min_stay_val
@@ -1587,6 +1913,7 @@ def _render_route_wizard(
                     type="primary",
                     icon=":material/arrow_forward:",
                     key="btn_wizard_next_2",
+                    disabled=is_busy,
                 ):
                     if d_to_val < d_from_val:
                         st.error("Period end must be on or after period start.")
@@ -1649,12 +1976,14 @@ def _render_route_wizard(
                 value=float(draft["target_max_price"]),
                 step=10.0,
                 key=f"{key_prefix}_target",
+                disabled=is_busy,
             )
             provider_val = p2.selectbox(
                 "Provider override",
                 options=provider_options,
                 index=prov_idx,
                 key=f"{key_prefix}_provider",
+                disabled=is_busy,
             )
 
             with st.container(horizontal=True):
@@ -1663,11 +1992,13 @@ def _render_route_wizard(
                         "Route active",
                         value=bool(draft["is_active"]),
                         key=f"{key_prefix}_active",
+                        disabled=is_busy,
                     )
                     reset_sched_val = st.toggle(
                         "Scrape immediately",
                         value=bool(draft["reset_schedule"]),
                         key=f"{key_prefix}_reset_sched",
+                        disabled=is_busy,
                     )
                 else:
                     active_val = True
@@ -1677,10 +2008,16 @@ def _render_route_wizard(
                     "Sync to Modal Cloud",
                     value=bool(draft["sync_modal"]),
                     key=f"{key_prefix}_sync_modal",
+                    disabled=is_busy,
                 )
 
             with st.container(horizontal=True, horizontal_alignment="distribute"):
-                if st.button("Back", icon=":material/arrow_back:", key="btn_wizard_back_3"):
+                if st.button(
+                    "Back",
+                    icon=":material/arrow_back:",
+                    key="btn_wizard_back_3",
+                    disabled=is_busy,
+                ):
                     draft["target_max_price"] = target_val
                     draft["provider_override"] = provider_val
                     draft["is_active"] = active_val
@@ -1695,6 +2032,7 @@ def _render_route_wizard(
                     type="primary",
                     icon=":material/check:",
                     key="btn_wizard_save",
+                    disabled=is_busy,
                 ):
                     try:
                         cfg = RouteConfig(
@@ -1743,25 +2081,31 @@ def _render_route_wizard(
                                 msg += " Pushed to Modal Cloud."
 
                         _close_route_wizard()
+                        _mark_data_refreshed()
                         st.session_state["routes_flash"] = ("success", msg)
                         st.rerun()
                     except (ValueError, SyncError, OSError) as exc:
                         st.error(f"Could not save route: {exc}")
 
 
-def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
+def _render_routes_tab(
+    settings: Settings,
+    repo: FlightRepository,
+    *,
+    is_busy: bool = False,
+) -> None:
     view = st.session_state.get("routes_view", "list")
     routes = repo.list_routes()
 
     if view == "add":
-        _render_route_wizard(settings, repo, mode="add")
+        _render_route_wizard(settings, repo, mode="add", is_busy=is_busy)
         return
 
     if view == "edit":
         editing_id = st.session_state.get("editing_route_id")
         target = next((r for r in routes if r.id == editing_id), None)
         if target is not None:
-            _render_route_wizard(settings, repo, mode="edit", existing=target)
+            _render_route_wizard(settings, repo, mode="edit", existing=target, is_busy=is_busy)
             return
         _close_route_wizard()
 
@@ -1786,9 +2130,16 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
             type="primary",
             icon=":material/add:",
             key="btn_open_add_route",
+            disabled=is_busy,
         ):
             _init_route_wizard(settings, mode="add")
             st.rerun()
+
+    if is_busy:
+        st.caption(
+            ":material/lock: Route changes and database reset are temporarily locked "
+            "while sync/scrape is in progress to keep data consistent."
+        )
 
     flash = st.session_state.pop("routes_flash", None)
     if flash:
@@ -1832,6 +2183,7 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                             "Edit",
                             icon=":material/edit:",
                             key=f"btn_edit_route_{rid}",
+                            disabled=is_busy,
                         ):
                             _init_route_wizard(settings, mode="edit", existing=r)
                             st.rerun()
@@ -1840,7 +2192,12 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                         toggle_icon = (
                             ":material/pause_circle:" if r.is_active else ":material/play_circle:"
                         )
-                        if st.button(toggle_label, icon=toggle_icon, key=f"btn_toggle_route_{rid}"):
+                        if st.button(
+                            toggle_label,
+                            icon=toggle_icon,
+                            key=f"btn_toggle_route_{rid}",
+                            disabled=is_busy,
+                        ):
                             new_state = not r.is_active
                             repo.set_route_active(rid, new_state)
                             verb = "Resumed" if new_state else "Paused"
@@ -1854,6 +2211,7 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                             "Delete",
                             icon=":material/delete:",
                             key=f"btn_delete_route_{rid}",
+                            disabled=is_busy,
                         ):
                             st.session_state["confirm_delete_route_id"] = rid
 
@@ -1888,6 +2246,7 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                         "Also delete from Modal Cloud",
                         value=False,
                         key=f"chk_delete_route_modal_{rid}",
+                        disabled=is_busy,
                     )
                     with st.container(horizontal=True):
                         if st.button(
@@ -1895,6 +2254,7 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                             type="primary",
                             icon=":material/delete_forever:",
                             key=f"btn_confirm_delete_route_{rid}",
+                            disabled=is_busy,
                         ):
                             try:
                                 repo.delete_route(rid)
@@ -1907,7 +2267,11 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                                 st.rerun()
                             except (SyncError, OSError) as exc:
                                 st.error(f"Could not delete route: {exc}")
-                        if st.button("Cancel", key=f"btn_cancel_delete_route_{rid}"):
+                        if st.button(
+                            "Cancel",
+                            key=f"btn_cancel_delete_route_{rid}",
+                            disabled=is_busy,
+                        ):
                             st.session_state.pop("confirm_delete_route_id", None)
                             st.rerun()
 
@@ -1927,18 +2291,21 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                 "Keep configured routes",
                 value=False,
                 key="chk_reset_db_keep_routes",
+                disabled=is_busy,
                 help="Clear only collected flights, price snapshots, and alert history.",
             )
             sync_reset_modal = st.toggle(
                 "Also reset on Modal Cloud",
                 value=False,
                 key="chk_reset_db_sync_modal",
+                disabled=is_busy,
             )
 
         if st.button(
             "Reset database",
             icon=":material/restart_alt:",
             key="btn_reset_db",
+            disabled=is_busy,
         ):
             st.session_state["confirm_reset_db"] = True
 
@@ -1961,6 +2328,7 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                     type="primary",
                     icon=":material/delete_forever:",
                     key="btn_confirm_reset_db",
+                    disabled=is_busy,
                 ):
                     try:
                         removed = repo.reset_database(keep_routes=keep_routes_on_reset)
@@ -1976,11 +2344,12 @@ def _render_routes_tab(settings: Settings, repo: FlightRepository) -> None:
                         st.session_state.pop("confirm_reset_db", None)
                         st.session_state.pop("confirm_delete_route_id", None)
                         _close_route_wizard()
+                        _mark_data_refreshed()
                         st.session_state["routes_flash"] = ("success", msg)
                         st.rerun()
                     except (SyncError, OSError) as exc:
                         st.error(f"Could not reset database: {exc}")
-                if st.button("Cancel", key="btn_cancel_reset_db"):
+                if st.button("Cancel", key="btn_cancel_reset_db", disabled=is_busy):
                     st.session_state.pop("confirm_reset_db", None)
                     st.rerun()
 
@@ -2005,7 +2374,15 @@ def main() -> None:
     analytics = FlightAnalytics(repo.db_path)
     predictor = PricePredictor(settings.models_dir)
 
-    _render_sidebar(settings, repo)
+    is_busy = _is_any_task_active()
+    _render_sidebar(settings, repo, is_busy=is_busy)
+
+    _render_task_flash()
+    if is_busy:
+        st.caption(
+            ":material/sync: Background task running — you can keep exploring saved data below. "
+            "Views refresh automatically when the task finishes."
+        )
 
     if settings.enable_direct_scraping:
         tab_rt, tab_signals, tab_charts, tab_local_wizz, tab_routes, tab_providers = st.tabs(
@@ -2025,9 +2402,9 @@ def main() -> None:
         with tab_charts:
             _render_charts_tab(repo, analytics)
         with tab_local_wizz:
-            _render_local_wizz_tab(settings, repo)
+            _render_local_wizz_tab(settings, repo, is_busy=is_busy)
         with tab_routes:
-            _render_routes_tab(settings, repo)
+            _render_routes_tab(settings, repo, is_busy=is_busy)
         with tab_providers:
             _render_providers_tab(analytics)
     else:
@@ -2047,7 +2424,7 @@ def main() -> None:
         with tab_charts:
             _render_charts_tab(repo, analytics)
         with tab_routes:
-            _render_routes_tab(settings, repo)
+            _render_routes_tab(settings, repo, is_busy=is_busy)
         with tab_providers:
             _render_providers_tab(analytics)
 
